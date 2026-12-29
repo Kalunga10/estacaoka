@@ -1,0 +1,601 @@
+import csv
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+import io
+from pathlib import Path
+
+from django.db import transaction
+from django.http import HttpResponse
+from rest_framework import permissions, status
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from .models import Estacao, RegistroMeteorologico
+
+TZ_BRT = timezone(timedelta(hours=-3))
+
+CAMPOS_NUM = (
+    "temp_inst_c",
+    "temp_max_c",
+    "temp_min_c",
+    "umid_inst_pct",
+    "umid_max_pct",
+    "umid_min_pct",
+    "pto_orvalho_inst_c",
+    "pto_orvalho_max_c",
+    "pto_orvalho_min_c",
+    "pressao_inst_hpa",
+    "pressao_max_hpa",
+    "pressao_min_hpa",
+    "vento_vel_ms",
+    "vento_dir_graus",
+    "vento_raj_ms",
+    "radiacao_kj_m2",
+    "chuva_mm",
+)
+
+
+def _dec(valor):
+    if valor is None:
+        return None
+    texto = str(valor).strip().replace(",", ".")
+    if not texto or texto in {"-", "nan", "none", "null"}:
+        return None
+    try:
+        return Decimal(texto)
+    except InvalidOperation:
+        return None
+
+
+def _parse_data_fundacao(valor):
+    if valor is None:
+        return None
+    texto = str(valor).strip()
+    if not texto or texto in {"-", "nan", "none", "null"}:
+        return None
+    for fmt in (
+        "%Y-%m-%d",
+        "%d/%m/%Y",
+        "%Y/%m/%d",
+        "%d/%m/%y",
+        "%y-%m-%d",
+        "%d-%m-%Y",
+    ):
+        try:
+            return datetime.strptime(texto, fmt).date()
+        except ValueError:
+            continue
+    raise ValueError(f"Data de fundação inválida: '{texto}'.")
+
+
+def _detectar_delimitador(amostra: str) -> str:
+    primeira_linha = (amostra.splitlines() or [""])[0]
+    for sep in (";", "\t", "|", ","):
+        if sep in primeira_linha:
+            return sep
+    return ","
+
+
+def _parse_data_hora_brt(item: dict):
+    data_hora = item.get("data_hora_brt")
+    if data_hora:
+        if isinstance(data_hora, datetime):
+            dt = data_hora
+        else:
+            texto = str(data_hora).strip()
+            try:
+                dt = datetime.fromisoformat(texto)
+            except ValueError:
+                dt = datetime.strptime(texto, "%d/%m/%Y %H:%M")
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=TZ_BRT)
+        else:
+            dt = dt.astimezone(TZ_BRT)
+        return dt
+
+    data_brt = (item.get("data_brt") or "").strip()
+    hora_brt = (item.get("hora_brt") or "").strip()
+    if not data_brt or not hora_brt:
+        raise ValueError("Informe 'data_hora_brt' ou 'data_brt' e 'hora_brt'.")
+
+    dt = datetime.strptime(f"{data_brt} {hora_brt}", "%d/%m/%Y %H:%M")
+    return dt.replace(tzinfo=TZ_BRT)
+
+
+def _upsert_estacao(item: dict) -> Estacao:
+    codigo_wmo = (
+        item.get("codigo_wmo")
+        or item.get("codigo (wmo)")
+        or item.get("codigo")
+        or ""
+    ).strip().upper()
+    if not codigo_wmo:
+        raise ValueError("Campo 'codigo_wmo' (ou 'codigo') é obrigatório.")
+
+    nome = (item.get("estacao") or codigo_wmo).strip() or codigo_wmo
+    uf = (item.get("uf") or "").strip().upper()[:2]
+    regiao = (item.get("regiao") or "").strip()[:16]
+
+    defaults = {
+        "regiao": regiao,
+        "uf": uf,
+        "estacao": nome,
+        "latitude": _dec(item.get("latitude")),
+        "longitude": _dec(item.get("longitude")),
+        "altitude": _dec(item.get("altitude")),
+        "data_fundacao": _parse_data_fundacao(
+            item.get("data_fundacao") or item.get("data de fundacao")
+        ),
+    }
+    if "ativa" in item and item["ativa"] is not None:
+        if isinstance(item["ativa"], bool):
+            defaults["ativa"] = item["ativa"]
+        else:
+            defaults["ativa"] = str(item["ativa"]).strip().lower() in {
+                "1",
+                "true",
+                "sim",
+                "yes",
+            }
+
+    estacao_obj, _ = Estacao.objects.update_or_create(
+        codigo_wmo=codigo_wmo,
+        defaults=defaults,
+    )
+    return estacao_obj
+
+
+def _garantir_estacao_registro(
+    codigo: str, nome: str, uf: str = "", regiao: str = ""
+) -> Estacao:
+    codigo_limpo = codigo.strip().upper()
+    uf_limpa = (uf or "").strip().upper()[:2]
+    regiao_limpa = (regiao or "").strip()[:16]
+    nome_limpo = nome if nome and nome != "-" else codigo_limpo
+
+    estacao_obj, created = Estacao.objects.get_or_create(
+        codigo_wmo=codigo_limpo,
+        defaults={
+            "regiao": regiao_limpa,
+            "uf": uf_limpa,
+            "estacao": nome_limpo,
+            "ativa": True,
+        },
+    )
+    if not created:
+        campos_atualizar = []
+        if nome and nome != "-" and estacao_obj.estacao in {"", codigo_limpo}:
+            estacao_obj.estacao = nome
+            campos_atualizar.append("estacao")
+        if uf_limpa and not estacao_obj.uf:
+            estacao_obj.uf = uf_limpa
+            campos_atualizar.append("uf")
+        if regiao_limpa and not estacao_obj.regiao:
+            estacao_obj.regiao = regiao_limpa
+            campos_atualizar.append("regiao")
+        if campos_atualizar:
+            campos_atualizar.append("atualizado_em")
+            estacao_obj.save(update_fields=campos_atualizar)
+    return estacao_obj
+
+
+def _upsert_registro(item: dict) -> RegistroMeteorologico:
+    codigo = (item.get("codigo") or "").strip().upper()
+    if not codigo:
+        raise ValueError("Campo 'codigo' é obrigatório.")
+
+    dt_brt = _parse_data_hora_brt(item)
+    nome_estacao = (item.get("estacao") or "-").strip() or "-"
+    estacao_obj = _garantir_estacao_registro(
+        codigo=codigo,
+        nome=nome_estacao,
+        uf=item.get("uf") or "",
+        regiao=item.get("regiao") or "",
+    )
+
+    defaults = {
+        "estacao_ref": estacao_obj,
+        "estacao": nome_estacao,
+        "data_brt": (item.get("data_brt") or dt_brt.strftime("%d/%m/%Y")).strip(),
+        "hora_brt": (item.get("hora_brt") or dt_brt.strftime("%H:%M")).strip(),
+        "data_utc": (item.get("data_utc") or "").strip(),
+        "hora_utc": (item.get("hora_utc") or "").strip(),
+    }
+    for campo in CAMPOS_NUM:
+        defaults[campo] = _dec(item.get(campo))
+
+    obj, _ = RegistroMeteorologico.objects.update_or_create(
+        codigo=codigo,
+        data_hora_brt=dt_brt,
+        defaults=defaults,
+    )
+    return obj
+
+
+class ListaEstacoesGOView(APIView):
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        qs = Estacao.objects.order_by("uf", "codigo_wmo")
+        codigo = (
+            request.query_params.get("codigo_wmo")
+            or request.query_params.get("codigo")
+            or ""
+        ).strip()
+        uf = (request.query_params.get("uf") or "").strip()
+        regiao = (request.query_params.get("regiao") or "").strip()
+        if codigo:
+            qs = qs.filter(codigo_wmo__iexact=codigo)
+        if uf:
+            qs = qs.filter(uf__iexact=uf)
+        if regiao:
+            qs = qs.filter(regiao__iexact=regiao)
+
+        estacoes = [
+            {
+                "id": e.id,
+                "regiao": e.regiao,
+                "uf": e.uf,
+                "estacao": e.estacao,
+                "codigo_wmo": e.codigo_wmo,
+                "latitude": str(e.latitude) if e.latitude is not None else None,
+                "longitude": str(e.longitude) if e.longitude is not None else None,
+                "altitude": str(e.altitude) if e.altitude is not None else None,
+                "data_fundacao": e.data_fundacao.isoformat() if e.data_fundacao else None,
+                "ativa": e.ativa,
+            }
+            for e in qs
+        ]
+        return Response({"total": len(estacoes), "estacoes": estacoes})
+
+
+class SalvarEstacoesGOView(APIView):
+    def post(self, request):
+        payload = request.data
+        if isinstance(payload, dict):
+            if isinstance(payload.get("estacoes"), list):
+                itens = payload["estacoes"]
+            elif isinstance(payload.get("estacao_obj"), dict):
+                itens = [payload["estacao_obj"]]
+            else:
+                itens = (
+                    [payload]
+                    if ("codigo_wmo" in payload or "codigo" in payload)
+                    else []
+                )
+        elif isinstance(payload, list):
+            itens = payload
+        else:
+            itens = []
+
+        if not itens:
+            return Response(
+                {
+                    "detail": "Envie um objeto ou lista com 'codigo_wmo' (ou 'codigo') e 'estacao'."
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        salvos = 0
+        erros = []
+        for idx, item in enumerate(itens):
+            if not isinstance(item, dict):
+                erros.append({"indice": idx, "erro": "Item deve ser um objeto JSON."})
+                continue
+            item_limpo = {
+                str(k).strip().lower(): (v.strip() if isinstance(v, str) else v)
+                for k, v in item.items()
+            }
+            try:
+                with transaction.atomic():
+                    _upsert_estacao(item_limpo)
+                salvos += 1
+            except Exception as exc:
+                erros.append(
+                    {
+                        "indice": idx,
+                        "codigo_wmo": item_limpo.get("codigo_wmo"),
+                        "erro": str(exc),
+                    }
+                )
+
+        http_status = (
+            status.HTTP_400_BAD_REQUEST
+            if (erros and salvos == 0)
+            else status.HTTP_200_OK
+        )
+        return Response(
+            {
+                "modo": "estacoes_json",
+                "recebidos": len(itens),
+                "salvos": salvos,
+                "erros": erros,
+            },
+            status=http_status,
+        )
+
+
+class ListaRegistrosGOView(APIView):
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        qs = RegistroMeteorologico.objects.select_related("estacao_ref").order_by(
+            "-data_hora_brt", "codigo"
+        )
+
+        codigo = (request.query_params.get("codigo") or "").strip()
+        uf = (request.query_params.get("uf") or "").strip()
+        regiao = (request.query_params.get("regiao") or "").strip()
+        data_brt = (request.query_params.get("data_brt") or "").strip()
+        hora_brt = (request.query_params.get("hora_brt") or "").strip()
+
+        if codigo:
+            qs = qs.filter(codigo__iexact=codigo)
+        if uf:
+            qs = qs.filter(estacao_ref__uf__iexact=uf)
+        if regiao:
+            qs = qs.filter(estacao_ref__regiao__iexact=regiao)
+        if data_brt:
+            qs = qs.filter(data_brt=data_brt)
+        if hora_brt:
+            qs = qs.filter(hora_brt=hora_brt)
+
+        limite_raw = request.query_params.get("limite", "200")
+        try:
+            limite = max(1, min(int(limite_raw), 2000))
+        except ValueError:
+            limite = 200
+
+        total = qs.count()
+        registros = [
+            {
+                "id": r.id,
+                "codigo": r.codigo,
+                "estacao": r.estacao,
+                "estacao_ref": (
+                    {
+                        "codigo_wmo": r.estacao_ref.codigo_wmo,
+                        "regiao": r.estacao_ref.regiao,
+                        "uf": r.estacao_ref.uf,
+                        "latitude": (
+                            str(r.estacao_ref.latitude)
+                            if r.estacao_ref.latitude is not None
+                            else None
+                        ),
+                        "longitude": (
+                            str(r.estacao_ref.longitude)
+                            if r.estacao_ref.longitude is not None
+                            else None
+                        ),
+                        "altitude": (
+                            str(r.estacao_ref.altitude)
+                            if r.estacao_ref.altitude is not None
+                            else None
+                        ),
+                    }
+                    if r.estacao_ref
+                    else None
+                ),
+                "data_hora_brt": r.data_hora_brt.isoformat(),
+                "data_brt": r.data_brt,
+                "hora_brt": r.hora_brt,
+                "data_utc": r.data_utc,
+                "hora_utc": r.hora_utc,
+                **{
+                    campo: (
+                        str(getattr(r, campo))
+                        if getattr(r, campo) is not None
+                        else None
+                    )
+                    for campo in CAMPOS_NUM
+                },
+            }
+            for r in qs[:limite]
+        ]
+        return Response({"total": total, "retornados": len(registros), "registros": registros})
+
+
+class SalvarRegistrosGOView(APIView):
+    def post(self, request):
+        arquivo = request.FILES.get("arquivo") or request.FILES.get("file")
+        if arquivo:
+            conteudo = arquivo.read().decode("utf-8-sig", errors="replace")
+            return self._salvar_csv_texto(conteudo, origem="upload")
+
+        payload = request.data
+
+        if isinstance(payload, dict):
+            caminho_raw = (
+                payload.get("caminho") or payload.get("arquivo_path") or ""
+            ).strip()
+            conteudo_raw = (
+                payload.get("conteudo") or payload.get("csv") or payload.get("texto")
+            )
+
+            if caminho_raw:
+                caminho = Path(caminho_raw)
+                if not caminho.exists() or not caminho.is_file():
+                    return Response(
+                        {"detail": f"Arquivo não encontrado: {caminho}"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if caminho.suffix.lower() not in (".csv", ".txt"):
+                    return Response(
+                        {"detail": "Use arquivo .csv ou .txt."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                conteudo = caminho.read_text(encoding="utf-8-sig", errors="replace")
+                return self._salvar_csv_texto(conteudo, origem="caminho")
+
+            if isinstance(conteudo_raw, str) and conteudo_raw.strip():
+                return self._salvar_csv_texto(conteudo_raw, origem="texto")
+
+            if isinstance(payload.get("registro"), dict):
+                itens = [payload["registro"]]
+            elif isinstance(payload.get("registros"), list):
+                itens = payload["registros"]
+            else:
+                itens = [payload] if "codigo" in payload else []
+        elif isinstance(payload, list):
+            itens = payload
+        else:
+            itens = []
+
+        if not itens:
+            return Response(
+                {
+                    "detail": (
+                        "Envie um objeto manual (com 'codigo', 'data_brt', 'hora_brt'), "
+                        "'registros' (lista), 'registro' (objeto), 'caminho' (.csv/.txt), "
+                        "'conteudo' (texto) ou 'arquivo' (multipart)."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        salvos = 0
+        erros = []
+        for idx, item in enumerate(itens):
+            if not isinstance(item, dict):
+                erros.append({"indice": idx, "erro": "Item deve ser um objeto JSON."})
+                continue
+            item_limpo = {
+                str(k).strip().lower(): (v.strip() if isinstance(v, str) else v)
+                for k, v in item.items()
+            }
+            try:
+                with transaction.atomic():
+                    _upsert_registro(item_limpo)
+                salvos += 1
+            except Exception as exc:
+                erros.append(
+                    {
+                        "indice": idx,
+                        "codigo": item_limpo.get("codigo"),
+                        "erro": str(exc),
+                    }
+                )
+
+        http_status = (
+            status.HTTP_400_BAD_REQUEST
+            if (erros and salvos == 0)
+            else status.HTTP_200_OK
+        )
+        return Response(
+            {
+                "modo": "json",
+                "recebidos": len(itens),
+                "salvos": salvos,
+                "erros": erros,
+            },
+            status=http_status,
+        )
+
+    def _salvar_csv_texto(self, conteudo: str, origem: str):
+        if not conteudo or not conteudo.strip():
+            return Response(
+                {"detail": "Conteúdo CSV/TXT vazio."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        delimitador = _detectar_delimitador(conteudo)
+        leitor = csv.DictReader(io.StringIO(conteudo), delimiter=delimitador)
+
+        salvos = 0
+        erros = []
+        for linha_num, linha in enumerate(leitor, start=2):
+            linha_limpa = {
+                (k or "").strip().lower(): (v.strip() if isinstance(v, str) else v)
+                for k, v in linha.items()
+            }
+            if not any(linha_limpa.values()):
+                continue
+            try:
+                with transaction.atomic():
+                    _upsert_registro(linha_limpa)
+                salvos += 1
+            except Exception as exc:
+                erros.append({"linha": linha_num, "erro": str(exc)})
+
+        http_status = (
+            status.HTTP_400_BAD_REQUEST
+            if (erros and salvos == 0)
+            else status.HTTP_200_OK
+        )
+        return Response(
+            {
+                "modo": "csv_txt",
+                "origem": origem,
+                "delimitador": delimitador,
+                "salvos": salvos,
+                "erros": erros,
+            },
+            status=http_status,
+        )
+
+
+class ImportarCsvGOView(SalvarRegistrosGOView):
+    pass
+
+
+class ExportarCsvGOView(APIView):
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        qs = RegistroMeteorologico.objects.select_related("estacao_ref").order_by(
+            "data_hora_brt", "codigo"
+        )
+        codigo = (request.query_params.get("codigo") or "").strip()
+        uf = (request.query_params.get("uf") or "").strip()
+        regiao = (request.query_params.get("regiao") or "").strip()
+        data_brt = (request.query_params.get("data_brt") or "").strip()
+
+        if codigo:
+            qs = qs.filter(codigo__iexact=codigo)
+        if uf:
+            qs = qs.filter(estacao_ref__uf__iexact=uf)
+        if regiao:
+            qs = qs.filter(estacao_ref__regiao__iexact=regiao)
+        if data_brt:
+            qs = qs.filter(data_brt=data_brt)
+
+        buffer = io.StringIO()
+        colunas = [
+            "codigo",
+            "estacao",
+            "uf",
+            "regiao",
+            "data_hora_brt",
+            "data_brt",
+            "hora_brt",
+            "data_utc",
+            "hora_utc",
+            *CAMPOS_NUM,
+        ]
+        writer = csv.DictWriter(buffer, fieldnames=colunas)
+        writer.writeheader()
+
+        for r in qs:
+            linha = {
+                "codigo": r.codigo,
+                "estacao": r.estacao,
+                "uf": r.estacao_ref.uf if r.estacao_ref else "",
+                "regiao": r.estacao_ref.regiao if r.estacao_ref else "",
+                "data_hora_brt": r.data_hora_brt.isoformat(),
+                "data_brt": r.data_brt,
+                "hora_brt": r.hora_brt,
+                "data_utc": r.data_utc,
+                "hora_utc": r.hora_utc,
+            }
+            for campo in CAMPOS_NUM:
+                val = getattr(r, campo)
+                linha[campo] = "" if val is None else str(val)
+            writer.writerow(linha)
+
+        filename = f"registros_meteo_{uf.lower() or 'brasil'}.csv"
+        response = HttpResponse(buffer.getvalue(), content_type="text/csv; charset=utf-8")
+        response["Content-Disposition"] = f'attachment; filename="{filename}"'
+        return response

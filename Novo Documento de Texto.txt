@@ -1,0 +1,28 @@
+@echo off
+chcp 65001 >nul
+setlocal
+
+REM Vai para a pasta onde este .bat esta salvo
+cd /d "%~dp0"
+
+REM Ativa o venv se existir (ajuste o caminho se usar .venv, venv ou conda)
+if exist ".venv\Scripts\activate.bat" call ".venv\Scripts\activate.bat"
+if exist "venv\Scripts\activate.bat" call "venv\Scripts\activate.bat"
+
+REM Valores padrao (pode sobrescrever via variaveis de ambiente antes de rodar)
+if "%DJANGO_SUPERUSER_USERNAME%"=="" set "DJANGO_SUPERUSER_USERNAME=admin"
+if "%DJANGO_SUPERUSER_EMAIL%"=="" set "DJANGO_SUPERUSER_EMAIL=admin@exemplo.local"
+if "%DJANGO_SUPERUSER_PASSWORD%"=="" set "DJANGO_SUPERUSER_PASSWORD=TroqueEssaSenha123!"
+
+echo Verificando/criando superusuario "%DJANGO_SUPERUSER_USERNAME%"...
+
+python manage.py shell -c "import os; from django.contrib.auth import get_user_model; U=get_user_model(); u=os.environ['DJANGO_SUPERUSER_USERNAME']; e=os.environ['DJANGO_SUPERUSER_EMAIL']; p=os.environ['DJANGO_SUPERUSER_PASSWORD']; obj, created = U.objects.get_or_create(username=u, defaults={'email': e}); obj.email=e; obj.is_staff=True; obj.is_superuser=True; obj.set_password(p); obj.save(); print('CRIADO' if created else 'ATUALIZADO', u)"
+
+if errorlevel 1 (
+    echo [ERRO] Falha ao criar/atualizar superusuario.
+    pause
+    exit /b 1
+)
+
+echo Concluido com sucesso.
+pause
