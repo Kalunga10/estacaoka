@@ -5,7 +5,7 @@ import io
 from pathlib import Path
 
 from django.db import transaction
-from django.http import HttpResponse
+from django.http import StreamingHttpResponse
 from rest_framework import permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -13,6 +13,7 @@ from rest_framework.views import APIView
 from .models import Estacao, RegistroMeteorologico
 
 TZ_BRT = timezone(timedelta(hours=-3))
+BATCH_SIZE = 500
 
 CAMPOS_NUM = (
     "temp_inst_c",
@@ -32,6 +33,16 @@ CAMPOS_NUM = (
     "vento_raj_ms",
     "radiacao_kj_m2",
     "chuva_mm",
+)
+
+CAMPOS_REGISTRO_UPDATE = (
+    "estacao_ref",
+    "estacao",
+    "data_brt",
+    "hora_brt",
+    "data_utc",
+    "hora_utc",
+    *CAMPOS_NUM,
 )
 
 
@@ -145,55 +156,45 @@ def _upsert_estacao(item: dict) -> Estacao:
     return estacao_obj
 
 
-def _garantir_estacao_registro(
-    codigo: str, nome: str, uf: str = "", regiao: str = ""
-) -> Estacao:
-    codigo_limpo = codigo.strip().upper()
-    uf_limpa = (uf or "").strip().upper()[:2]
-    regiao_limpa = (regiao or "").strip()[:16]
-    nome_limpo = nome if nome and nome != "-" else codigo_limpo
-
-    estacao_obj, created = Estacao.objects.get_or_create(
-        codigo_wmo=codigo_limpo,
-        defaults={
-            "regiao": regiao_limpa,
-            "uf": uf_limpa,
-            "estacao": nome_limpo,
-            "ativa": True,
-        },
-    )
-    if not created:
-        campos_atualizar = []
-        if nome and nome != "-" and estacao_obj.estacao in {"", codigo_limpo}:
-            estacao_obj.estacao = nome
-            campos_atualizar.append("estacao")
-        if uf_limpa and not estacao_obj.uf:
-            estacao_obj.uf = uf_limpa
-            campos_atualizar.append("uf")
-        if regiao_limpa and not estacao_obj.regiao:
-            estacao_obj.regiao = regiao_limpa
-            campos_atualizar.append("regiao")
-        if campos_atualizar:
-            campos_atualizar.append("atualizado_em")
-            estacao_obj.save(update_fields=campos_atualizar)
-    return estacao_obj
-
-
-def _upsert_registro(item: dict) -> RegistroMeteorologico:
+def _preparar_registro(item: dict, cache_estacoes: dict):
     codigo = (item.get("codigo") or "").strip().upper()
     if not codigo:
         raise ValueError("Campo 'codigo' é obrigatório.")
 
     dt_brt = _parse_data_hora_brt(item)
     nome_estacao = (item.get("estacao") or "-").strip() or "-"
-    estacao_obj = _garantir_estacao_registro(
-        codigo=codigo,
-        nome=nome_estacao,
-        uf=item.get("uf") or "",
-        regiao=item.get("regiao") or "",
-    )
+    uf_limpa = (item.get("uf") or "").strip().upper()[:2]
+    regiao_limpa = (item.get("regiao") or "").strip()[:16]
 
-    defaults = {
+    estacao_obj = cache_estacoes.get(codigo)
+    if estacao_obj is None:
+        nome_limpo = nome_estacao if nome_estacao != "-" else codigo
+        estacao_obj, created = Estacao.objects.get_or_create(
+            codigo_wmo=codigo,
+            defaults={
+                "regiao": regiao_limpa,
+                "uf": uf_limpa,
+                "estacao": nome_limpo,
+                "ativa": True,
+            },
+        )
+        if not created:
+            campos_atualizar = []
+            if nome_estacao != "-" and estacao_obj.estacao in {"", codigo}:
+                estacao_obj.estacao = nome_estacao
+                campos_atualizar.append("estacao")
+            if uf_limpa and not estacao_obj.uf:
+                estacao_obj.uf = uf_limpa
+                campos_atualizar.append("uf")
+            if regiao_limpa and not estacao_obj.regiao:
+                estacao_obj.regiao = regiao_limpa
+                campos_atualizar.append("regiao")
+            if campos_atualizar:
+                campos_atualizar.append("atualizado_em")
+                estacao_obj.save(update_fields=campos_atualizar)
+        cache_estacoes[codigo] = estacao_obj
+
+    valores = {
         "estacao_ref": estacao_obj,
         "estacao": nome_estacao,
         "data_brt": (item.get("data_brt") or dt_brt.strftime("%d/%m/%Y")).strip(),
@@ -202,14 +203,74 @@ def _upsert_registro(item: dict) -> RegistroMeteorologico:
         "hora_utc": (item.get("hora_utc") or "").strip(),
     }
     for campo in CAMPOS_NUM:
-        defaults[campo] = _dec(item.get(campo))
+        valores[campo] = _dec(item.get(campo))
 
-    obj, _ = RegistroMeteorologico.objects.update_or_create(
-        codigo=codigo,
-        data_hora_brt=dt_brt,
-        defaults=defaults,
-    )
-    return obj
+    return codigo, dt_brt, valores
+
+
+def _persistir_lote_registros(registros_preparados: list, batch_size: int = BATCH_SIZE) -> int:
+    """Faz upsert em lotes usando bulk_create / bulk_update para evitar OOM e timeouts."""
+    if not registros_preparados:
+        return 0
+
+    # Deduplica dentro do próprio lote mantendo a última ocorrência
+    dedup = {}
+    for codigo, dt_brt, valores in registros_preparados:
+        dedup[(codigo, dt_brt)] = valores
+
+    total_salvos = 0
+    chaves = list(dedup.keys())
+
+    for i in range(0, len(chaves), batch_size):
+        lote_chaves = chaves[i : i + batch_size]
+        codigos_lote = list({c for c, _ in lote_chaves})
+        dts_lote = list({d for _, d in lote_chaves})
+
+        existentes = {
+            (r.codigo, r.data_hora_brt): r
+            for r in RegistroMeteorologico.objects.filter(
+                codigo__in=codigos_lote,
+                data_hora_brt__in=dts_lote,
+            ).only("id", "codigo", "data_hora_brt")
+        }
+
+        para_criar = []
+        para_atualizar = []
+
+        for chave in lote_chaves:
+            codigo, dt_brt = chave
+            valores = dedup[chave]
+            existente = existentes.get(chave)
+            if existente:
+                for campo, val in valores.items():
+                    setattr(existente, campo, val)
+                para_atualizar.append(existente)
+            else:
+                para_criar.append(
+                    RegistroMeteorologico(
+                        codigo=codigo,
+                        data_hora_brt=dt_brt,
+                        **valores,
+                    )
+                )
+
+        with transaction.atomic():
+            if para_criar:
+                RegistroMeteorologico.objects.bulk_create(
+                    para_criar,
+                    batch_size=batch_size,
+                    ignore_conflicts=True,
+                )
+            if para_atualizar:
+                RegistroMeteorologico.objects.bulk_update(
+                    para_atualizar,
+                    fields=CAMPOS_REGISTRO_UPDATE,
+                    batch_size=batch_size,
+                )
+
+        total_salvos += len(lote_chaves)
+
+    return total_salvos
 
 
 class ListaEstacoesGOView(APIView):
@@ -455,8 +516,10 @@ class SalvarRegistrosGOView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        salvos = 0
+        cache_estacoes = {}
+        preparados = []
         erros = []
+
         for idx, item in enumerate(itens):
             if not isinstance(item, dict):
                 erros.append({"indice": idx, "erro": "Item deve ser um objeto JSON."})
@@ -466,9 +529,7 @@ class SalvarRegistrosGOView(APIView):
                 for k, v in item.items()
             }
             try:
-                with transaction.atomic():
-                    _upsert_registro(item_limpo)
-                salvos += 1
+                preparados.append(_preparar_registro(item_limpo, cache_estacoes))
             except Exception as exc:
                 erros.append(
                     {
@@ -477,6 +538,8 @@ class SalvarRegistrosGOView(APIView):
                         "erro": str(exc),
                     }
                 )
+
+        salvos = _persistir_lote_registros(preparados, batch_size=BATCH_SIZE)
 
         http_status = (
             status.HTTP_400_BAD_REQUEST
@@ -503,8 +566,11 @@ class SalvarRegistrosGOView(APIView):
         delimitador = _detectar_delimitador(conteudo)
         leitor = csv.DictReader(io.StringIO(conteudo), delimiter=delimitador)
 
-        salvos = 0
+        cache_estacoes = {}
+        preparados = []
         erros = []
+        salvos = 0
+
         for linha_num, linha in enumerate(leitor, start=2):
             linha_limpa = {
                 (k or "").strip().lower(): (v.strip() if isinstance(v, str) else v)
@@ -513,11 +579,17 @@ class SalvarRegistrosGOView(APIView):
             if not any(linha_limpa.values()):
                 continue
             try:
-                with transaction.atomic():
-                    _upsert_registro(linha_limpa)
-                salvos += 1
+                preparados.append(_preparar_registro(linha_limpa, cache_estacoes))
             except Exception as exc:
                 erros.append({"linha": linha_num, "erro": str(exc)})
+
+            if len(preparados) >= BATCH_SIZE:
+                salvos += _persistir_lote_registros(preparados, batch_size=BATCH_SIZE)
+                preparados.clear()
+
+        if preparados:
+            salvos += _persistir_lote_registros(preparados, batch_size=BATCH_SIZE)
+            preparados.clear()
 
         http_status = (
             status.HTTP_400_BAD_REQUEST
@@ -562,7 +634,6 @@ class ExportarCsvGOView(APIView):
         if data_brt:
             qs = qs.filter(data_brt=data_brt)
 
-        buffer = io.StringIO()
         colunas = [
             "codigo",
             "estacao",
@@ -575,27 +646,36 @@ class ExportarCsvGOView(APIView):
             "hora_utc",
             *CAMPOS_NUM,
         ]
-        writer = csv.DictWriter(buffer, fieldnames=colunas)
-        writer.writeheader()
 
-        for r in qs:
-            linha = {
-                "codigo": r.codigo,
-                "estacao": r.estacao,
-                "uf": r.estacao_ref.uf if r.estacao_ref else "",
-                "regiao": r.estacao_ref.regiao if r.estacao_ref else "",
-                "data_hora_brt": r.data_hora_brt.isoformat(),
-                "data_brt": r.data_brt,
-                "hora_brt": r.hora_brt,
-                "data_utc": r.data_utc,
-                "hora_utc": r.hora_utc,
-            }
-            for campo in CAMPOS_NUM:
-                val = getattr(r, campo)
-                linha[campo] = "" if val is None else str(val)
-            writer.writerow(linha)
+        def gerar_linhas():
+            buffer = io.StringIO()
+            writer = csv.DictWriter(buffer, fieldnames=colunas)
+            writer.writeheader()
+            yield buffer.getvalue()
+            buffer.seek(0)
+            buffer.truncate(0)
+
+            for r in qs.iterator(chunk_size=1000):
+                linha = {
+                    "codigo": r.codigo,
+                    "estacao": r.estacao,
+                    "uf": r.estacao_ref.uf if r.estacao_ref else "",
+                    "regiao": r.estacao_ref.regiao if r.estacao_ref else "",
+                    "data_hora_brt": r.data_hora_brt.isoformat(),
+                    "data_brt": r.data_brt,
+                    "hora_brt": r.hora_brt,
+                    "data_utc": r.data_utc,
+                    "hora_utc": r.hora_utc,
+                }
+                for campo in CAMPOS_NUM:
+                    val = getattr(r, campo)
+                    linha[campo] = "" if val is None else str(val)
+                writer.writerow(linha)
+                yield buffer.getvalue()
+                buffer.seek(0)
+                buffer.truncate(0)
 
         filename = f"registros_meteo_{uf.lower() or 'brasil'}.csv"
-        response = HttpResponse(buffer.getvalue(), content_type="text/csv; charset=utf-8")
+        response = StreamingHttpResponse(gerar_linhas(), content_type="text/csv; charset=utf-8")
         response["Content-Disposition"] = f'attachment; filename="{filename}"'
         return response
