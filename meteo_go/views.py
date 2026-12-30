@@ -45,11 +45,50 @@ CAMPOS_REGISTRO_UPDATE = (
     *CAMPOS_NUM,
 )
 
+MAPA_COLUNAS_CSV = {
+    "data": "data_brt",
+    "data_brt": "data_brt",
+    "hora (utc)": "hora_utc",
+    "hora_utc": "hora_utc",
+    "hora_brt": "hora_brt",
+    "data_utc": "data_utc",
+    "temp. ins. (c)": "temp_inst_c",
+    "temp. max. (c)": "temp_max_c",
+    "temp. min. (c)": "temp_min_c",
+    "umi. ins. (%)": "umid_inst_pct",
+    "umi. max. (%)": "umid_max_pct",
+    "umi. min. (%)": "umid_min_pct",
+    "pto orvalho ins. (c)": "pto_orvalho_inst_c",
+    "pto orvalho max. (c)": "pto_orvalho_max_c",
+    "pto orvalho min. (c)": "pto_orvalho_min_c",
+    "pressao ins. (hpa)": "pressao_inst_hpa",
+    "pressao max. (hpa)": "pressao_max_hpa",
+    "pressao min. (hpa)": "pressao_min_hpa",
+    "vel. vento (m/s)": "vento_vel_ms",
+    "dir. vento (m/s)": "vento_dir_graus",
+    "dir. vento (graus)": "vento_dir_graus",
+    "raj. vento (m/s)": "vento_raj_ms",
+    "radiacao (kj/m²)": "radiacao_kj_m2",
+    "radiacao (kj/m2)": "radiacao_kj_m2",
+    "chuva (mm)": "chuva_mm",
+}
+
+
+def _normalizar_item_colunas(item: dict) -> dict:
+    normalizado = {}
+    for k, v in item.items():
+        chave_limpa = (k or "").replace("\ufeff", "").strip().strip('"').lower()
+        chave_api = MAPA_COLUNAS_CSV.get(chave_limpa, chave_limpa)
+        valor_limpo = v.strip().strip('"') if isinstance(v, str) else v
+        if chave_api not in normalizado or normalizado[chave_api] in (None, ""):
+            normalizado[chave_api] = valor_limpo
+    return normalizado
+
 
 def _dec(valor):
     if valor is None:
         return None
-    texto = str(valor).strip().replace(",", ".")
+    texto = str(valor).strip().strip('"').replace(",", ".")
     if not texto or texto in {"-", "nan", "none", "null"}:
         return None
     try:
@@ -88,7 +127,7 @@ def _detectar_delimitador(amostra: str) -> str:
 
 
 def _normalizar_hora_utc_para_brt(hora_utc_raw: str) -> str:
-    texto = (hora_utc_raw or "").strip()
+    texto = (hora_utc_raw or "").strip().strip('"')
     if not texto:
         return ""
     if ":" in texto:
@@ -99,6 +138,9 @@ def _normalizar_hora_utc_para_brt(hora_utc_raw: str) -> str:
         digitos = texto.zfill(4)
         h = int(digitos[:2])
         m = int(digitos[2:4])
+
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        raise ValueError(f"Hora UTC inválida: '{hora_utc_raw}'.")
 
     dt_utc = datetime(2000, 1, 1, h, m, tzinfo=timezone.utc)
     dt_brt = dt_utc.astimezone(TZ_BRT)
@@ -181,14 +223,16 @@ def _upsert_estacao(item: dict) -> Estacao:
 
 def _preparar_registro(item: dict, cache_estacoes: dict, contexto: dict = None):
     ctx = contexto or {}
-    codigo = (item.get("codigo") or ctx.get("codigo") or "").strip().upper()
+    item_norm = _normalizar_item_colunas(item)
+
+    codigo = (item_norm.get("codigo") or ctx.get("codigo") or "").strip().upper()
     if not codigo:
         raise ValueError("Campo 'codigo' é obrigatório.")
 
-    dt_brt = _parse_data_hora_brt(item)
-    nome_estacao = (item.get("estacao") or ctx.get("estacao") or "-").strip() or "-"
-    uf_limpa = (item.get("uf") or ctx.get("uf") or "").strip().upper()[:2]
-    regiao_limpa = (item.get("regiao") or ctx.get("regiao") or "").strip()[:16]
+    dt_brt = _parse_data_hora_brt(item_norm)
+    nome_estacao = (item_norm.get("estacao") or ctx.get("estacao") or "-").strip() or "-"
+    uf_limpa = (item_norm.get("uf") or ctx.get("uf") or "").strip().upper()[:2]
+    regiao_limpa = (item_norm.get("regiao") or ctx.get("regiao") or "").strip()[:16]
 
     estacao_obj = cache_estacoes.get(codigo)
     if estacao_obj is None:
@@ -218,20 +262,20 @@ def _preparar_registro(item: dict, cache_estacoes: dict, contexto: dict = None):
                 estacao_obj.save(update_fields=campos_atualizar)
         cache_estacoes[codigo] = estacao_obj
 
-    hora_brt_calc = (item.get("hora_brt") or "").strip() or _normalizar_hora_utc_para_brt(
-        item.get("hora_utc") or item.get("hora (utc)") or ""
+    hora_brt_calc = (item_norm.get("hora_brt") or "").strip() or _normalizar_hora_utc_para_brt(
+        item_norm.get("hora_utc") or item_norm.get("hora (utc)") or ""
     )
 
     valores = {
         "estacao_ref": estacao_obj,
         "estacao": estacao_obj.estacao if nome_estacao == "-" else nome_estacao,
-        "data_brt": (item.get("data_brt") or item.get("data") or dt_brt.strftime("%d/%m/%Y")).strip(),
+        "data_brt": (item_norm.get("data_brt") or item_norm.get("data") or dt_brt.strftime("%d/%m/%Y")).strip(),
         "hora_brt": hora_brt_calc or dt_brt.strftime("%H:%M"),
-        "data_utc": (item.get("data_utc") or "").strip(),
-        "hora_utc": (item.get("hora_utc") or item.get("hora (utc)") or "").strip(),
+        "data_utc": (item_norm.get("data_utc") or "").strip() or "-",
+        "hora_utc": (item_norm.get("hora_utc") or item_norm.get("hora (utc)") or "").strip(),
     }
     for campo in CAMPOS_NUM:
-        valores[campo] = _dec(item.get(campo))
+        valores[campo] = _dec(item_norm.get(campo))
 
     return codigo, dt_brt, valores
 
@@ -580,10 +624,7 @@ class SalvarRegistrosGOView(APIView):
             if not isinstance(item, dict):
                 erros.append({"indice": idx, "erro": "Item deve ser um objeto JSON."})
                 continue
-            item_limpo = {
-                str(k).strip().lower(): (v.strip() if isinstance(v, str) else v)
-                for k, v in item.items()
-            }
+            item_limpo = _normalizar_item_colunas(item)
             try:
                 preparados.append(_preparar_registro(item_limpo, cache_estacoes, contexto))
             except Exception as exc:
@@ -628,11 +669,8 @@ class SalvarRegistrosGOView(APIView):
         salvos = 0
 
         for linha_num, linha in enumerate(leitor, start=2):
-            linha_limpa = {
-                (k or "").strip().lower(): (v.strip() if isinstance(v, str) else v)
-                for k, v in linha.items()
-            }
-            if not any(linha_limpa.values()):
+            linha_limpa = _normalizar_item_colunas(linha)
+            if not any(v not in (None, "") for v in linha_limpa.values()):
                 continue
             try:
                 preparados.append(_preparar_registro(linha_limpa, cache_estacoes, contexto))
