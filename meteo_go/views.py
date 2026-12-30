@@ -488,11 +488,29 @@ class ListaRegistrosGOView(APIView):
 class SalvarRegistrosGOView(APIView):
     def _extrair_contexto(self, request):
         data = request.data if isinstance(request.data, dict) else {}
+        post = request.POST if hasattr(request, "POST") else {}
+        qp = request.query_params if hasattr(request, "query_params") else {}
+
+        def _peg(chave):
+            return data.get(chave) or post.get(chave) or qp.get(chave) or ""
+
+        codigo = (_peg("codigo") or _peg("codigo_wmo") or "").strip().upper()
+        regiao = (_peg("regiao") or "").strip()
+        uf = (_peg("uf") or "").strip().upper()[:2]
+        estacao = (_peg("estacao") or "").strip()
+
+        if codigo:
+            estacao_obj = Estacao.objects.filter(codigo_wmo__iexact=codigo).first()
+            if estacao_obj:
+                estacao = estacao or estacao_obj.estacao
+                uf = uf or estacao_obj.uf
+                regiao = regiao or estacao_obj.regiao
+
         return {
-            "codigo": (data.get("codigo") or data.get("codigo_wmo") or "").strip().upper(),
-            "regiao": (data.get("regiao") or "").strip(),
-            "uf": (data.get("uf") or "").strip().upper()[:2],
-            "estacao": (data.get("estacao") or "").strip(),
+            "codigo": codigo,
+            "regiao": regiao,
+            "uf": uf,
+            "estacao": estacao,
         }
 
     def post(self, request):
