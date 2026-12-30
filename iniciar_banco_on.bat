@@ -1,7 +1,0 @@
-postgresql://estacaoka_db_user:slPCVJ4WZVqUOUkMnUUmANc7KqJK7UdU@dpg-dcq1ft8n74is73e6bmdg-a/estacaoka_db
-
-
-
-postgresql://estacaoka_db_user:slPCVJ4WZVqUOUkMnUUmANc7KqJK7UdU@dpg-dcq1ft8n74is73e6bmdg-a.ohio-postgres.render.com/estacaoka_db
-
-slPCVJ4WZVqUOUkMnUUmANc7KqJK7UdU
