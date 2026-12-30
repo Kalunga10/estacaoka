@@ -87,6 +87,24 @@ def _detectar_delimitador(amostra: str) -> str:
     return ","
 
 
+def _normalizar_hora_utc_para_brt(hora_utc_raw: str) -> str:
+    texto = (hora_utc_raw or "").strip()
+    if not texto:
+        return ""
+    if ":" in texto:
+        partes = texto.split(":")
+        h = int(partes[0])
+        m = int(partes[1]) if len(partes) > 1 else 0
+    else:
+        digitos = texto.zfill(4)
+        h = int(digitos[:2])
+        m = int(digitos[2:4])
+
+    dt_utc = datetime(2000, 1, 1, h, m, tzinfo=timezone.utc)
+    dt_brt = dt_utc.astimezone(TZ_BRT)
+    return dt_brt.strftime("%H:%M")
+
+
 def _parse_data_hora_brt(item: dict):
     data_hora = item.get("data_hora_brt")
     if data_hora:
@@ -104,10 +122,15 @@ def _parse_data_hora_brt(item: dict):
             dt = dt.astimezone(TZ_BRT)
         return dt
 
-    data_brt = (item.get("data_brt") or "").strip()
+    data_brt = (item.get("data_brt") or item.get("data") or "").strip()
     hora_brt = (item.get("hora_brt") or "").strip()
+    if not hora_brt:
+        hora_brt = _normalizar_hora_utc_para_brt(
+            item.get("hora_utc") or item.get("hora (utc)") or ""
+        )
+
     if not data_brt or not hora_brt:
-        raise ValueError("Informe 'data_hora_brt' ou 'data_brt' e 'hora_brt'.")
+        raise ValueError("Informe 'data_hora_brt' ou 'data_brt' e 'hora_brt' (ou 'hora_utc').")
 
     dt = datetime.strptime(f"{data_brt} {hora_brt}", "%d/%m/%Y %H:%M")
     return dt.replace(tzinfo=TZ_BRT)
@@ -156,15 +179,16 @@ def _upsert_estacao(item: dict) -> Estacao:
     return estacao_obj
 
 
-def _preparar_registro(item: dict, cache_estacoes: dict):
-    codigo = (item.get("codigo") or "").strip().upper()
+def _preparar_registro(item: dict, cache_estacoes: dict, contexto: dict = None):
+    ctx = contexto or {}
+    codigo = (item.get("codigo") or ctx.get("codigo") or "").strip().upper()
     if not codigo:
         raise ValueError("Campo 'codigo' é obrigatório.")
 
     dt_brt = _parse_data_hora_brt(item)
-    nome_estacao = (item.get("estacao") or "-").strip() or "-"
-    uf_limpa = (item.get("uf") or "").strip().upper()[:2]
-    regiao_limpa = (item.get("regiao") or "").strip()[:16]
+    nome_estacao = (item.get("estacao") or ctx.get("estacao") or "-").strip() or "-"
+    uf_limpa = (item.get("uf") or ctx.get("uf") or "").strip().upper()[:2]
+    regiao_limpa = (item.get("regiao") or ctx.get("regiao") or "").strip()[:16]
 
     estacao_obj = cache_estacoes.get(codigo)
     if estacao_obj is None:
@@ -194,13 +218,17 @@ def _preparar_registro(item: dict, cache_estacoes: dict):
                 estacao_obj.save(update_fields=campos_atualizar)
         cache_estacoes[codigo] = estacao_obj
 
+    hora_brt_calc = (item.get("hora_brt") or "").strip() or _normalizar_hora_utc_para_brt(
+        item.get("hora_utc") or item.get("hora (utc)") or ""
+    )
+
     valores = {
         "estacao_ref": estacao_obj,
-        "estacao": nome_estacao,
-        "data_brt": (item.get("data_brt") or dt_brt.strftime("%d/%m/%Y")).strip(),
-        "hora_brt": (item.get("hora_brt") or dt_brt.strftime("%H:%M")).strip(),
+        "estacao": estacao_obj.estacao if nome_estacao == "-" else nome_estacao,
+        "data_brt": (item.get("data_brt") or item.get("data") or dt_brt.strftime("%d/%m/%Y")).strip(),
+        "hora_brt": hora_brt_calc or dt_brt.strftime("%H:%M"),
         "data_utc": (item.get("data_utc") or "").strip(),
-        "hora_utc": (item.get("hora_utc") or "").strip(),
+        "hora_utc": (item.get("hora_utc") or item.get("hora (utc)") or "").strip(),
     }
     for campo in CAMPOS_NUM:
         valores[campo] = _dec(item.get(campo))
@@ -213,7 +241,6 @@ def _persistir_lote_registros(registros_preparados: list, batch_size: int = BATC
     if not registros_preparados:
         return 0
 
-    # Deduplica dentro do próprio lote mantendo a última ocorrência
     dedup = {}
     for codigo, dt_brt, valores in registros_preparados:
         dedup[(codigo, dt_brt)] = valores
@@ -459,11 +486,22 @@ class ListaRegistrosGOView(APIView):
 
 
 class SalvarRegistrosGOView(APIView):
+    def _extrair_contexto(self, request):
+        data = request.data if isinstance(request.data, dict) else {}
+        return {
+            "codigo": (data.get("codigo") or data.get("codigo_wmo") or "").strip().upper(),
+            "regiao": (data.get("regiao") or "").strip(),
+            "uf": (data.get("uf") or "").strip().upper()[:2],
+            "estacao": (data.get("estacao") or "").strip(),
+        }
+
     def post(self, request):
+        contexto = self._extrair_contexto(request)
+
         arquivo = request.FILES.get("arquivo") or request.FILES.get("file")
         if arquivo:
             conteudo = arquivo.read().decode("utf-8-sig", errors="replace")
-            return self._salvar_csv_texto(conteudo, origem="upload")
+            return self._salvar_csv_texto(conteudo, origem="upload", contexto=contexto)
 
         payload = request.data
 
@@ -488,17 +526,17 @@ class SalvarRegistrosGOView(APIView):
                         status=status.HTTP_400_BAD_REQUEST,
                     )
                 conteudo = caminho.read_text(encoding="utf-8-sig", errors="replace")
-                return self._salvar_csv_texto(conteudo, origem="caminho")
+                return self._salvar_csv_texto(conteudo, origem="caminho", contexto=contexto)
 
             if isinstance(conteudo_raw, str) and conteudo_raw.strip():
-                return self._salvar_csv_texto(conteudo_raw, origem="texto")
+                return self._salvar_csv_texto(conteudo_raw, origem="texto", contexto=contexto)
 
             if isinstance(payload.get("registro"), dict):
                 itens = [payload["registro"]]
             elif isinstance(payload.get("registros"), list):
                 itens = payload["registros"]
             else:
-                itens = [payload] if "codigo" in payload else []
+                itens = [payload] if ("codigo" in payload or contexto["codigo"]) else []
         elif isinstance(payload, list):
             itens = payload
         else:
@@ -529,12 +567,12 @@ class SalvarRegistrosGOView(APIView):
                 for k, v in item.items()
             }
             try:
-                preparados.append(_preparar_registro(item_limpo, cache_estacoes))
+                preparados.append(_preparar_registro(item_limpo, cache_estacoes, contexto))
             except Exception as exc:
                 erros.append(
                     {
                         "indice": idx,
-                        "codigo": item_limpo.get("codigo"),
+                        "codigo": item_limpo.get("codigo") or contexto.get("codigo"),
                         "erro": str(exc),
                     }
                 )
@@ -556,7 +594,7 @@ class SalvarRegistrosGOView(APIView):
             status=http_status,
         )
 
-    def _salvar_csv_texto(self, conteudo: str, origem: str):
+    def _salvar_csv_texto(self, conteudo: str, origem: str, contexto: dict = None):
         if not conteudo or not conteudo.strip():
             return Response(
                 {"detail": "Conteúdo CSV/TXT vazio."},
@@ -579,7 +617,7 @@ class SalvarRegistrosGOView(APIView):
             if not any(linha_limpa.values()):
                 continue
             try:
-                preparados.append(_preparar_registro(linha_limpa, cache_estacoes))
+                preparados.append(_preparar_registro(linha_limpa, cache_estacoes, contexto))
             except Exception as exc:
                 erros.append({"linha": linha_num, "erro": str(exc)})
 

@@ -1,11 +1,11 @@
 @echo off
 chcp 65001 >nul
-cd /d "%~dp0"
+cd /d "C:\api_met"
 
 set "GIT_EXE=git"
 if exist "%ProgramFiles%\Git\cmd\git.exe" set "GIT_EXE=%ProgramFiles%\Git\cmd\git.exe"
 
-set "REMOTE_URL=https://github.com/Kalunga10/estacaoka.git"
+set "REMOTE_URL=https://github.com/Kalunga10/gui_kar.git"
 
 if not exist ".git" (
   echo === A inicializar repositorio Git ===
