@@ -74,24 +74,20 @@ WSGI_APPLICATION = 'config.wsgi.application'
 
 
 # Database
-# Usa PostgreSQL se DATABASE_URL estiver definida (Render); caso contrário, SQLite local.
+# Exige PostgreSQL via DATABASE_URL (sem fallback para SQLite).
 DATABASE_URL = os.environ.get('DATABASE_URL')
+if not DATABASE_URL:
+    raise RuntimeError(
+        'DATABASE_URL não está configurada. Defina a URL do PostgreSQL no ambiente.'
+    )
 
-if DATABASE_URL:
-    DATABASES = {
-        'default': dj_database_url.config(
-            default=DATABASE_URL,
-            conn_max_age=600,
-            ssl_require=True,
-        )
-    }
-else:
-    DATABASES = {
-        'default': {
-            'ENGINE': 'django.db.backends.sqlite3',
-            'NAME': BASE_DIR / 'dados' / 'db.sqlite3',
-        }
-    }
+DATABASES = {
+    'default': dj_database_url.config(
+        default=DATABASE_URL,
+        conn_max_age=600,
+        ssl_require=True,
+    )
+}
 
 
 # Password validation
