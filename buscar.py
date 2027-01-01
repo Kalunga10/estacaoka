@@ -17,6 +17,7 @@ from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
@@ -35,10 +36,14 @@ HEADERS = {"User-Agent": "Mozilla/5.0"}
 PASTA_SAIDA = Path(r"C:\laac\dados")
 PASTA_SAIDA.mkdir(parents=True, exist_ok=True)
 ARQUIVO_CONFIG_UI = PASTA_SAIDA / "coletor_pyside_config.json"
+ARQUIVO_CACHE_ESTACOES = PASTA_SAIDA / "cache_estacoes_go.json"
+CACHE_ESTACOES_TTL_SEG = 24 * 3600  # 24 horas
 
 TZ_UTC = timezone.utc
 TZ_BRT = timezone(timedelta(hours=-3))  # Horário de Brasília (Goiás)
 HORAS_ALVO_BRT = {9, 15, 21}
+
+ESTACAO_BRASILIA = {"codigo": "A001", "nome": "BRASILIA"}
 
 CABECALHO_TABELA = [
     "Data_UTC",
@@ -93,18 +98,67 @@ MAPA_CAMPOS_NUM = [
 CHAVES_NUM_API = [chave for _, chave in MAPA_CAMPOS_NUM]
 
 
-def listar_estacoes_go() -> list[dict]:
+class ApiBloqueadaError(RuntimeError):
+    """Bloqueia coleta/envio quando a API retorna erro de autenticação ou HTTP inválido."""
+
+    def __init__(self, status_code: int, corpo: str, etapa: str = "API"):
+        self.status_code = status_code
+        self.corpo = (corpo or "").strip()
+        self.etapa = etapa
+        super().__init__(
+            f"Bloqueado por erro na {etapa} (HTTP {status_code}): {self.corpo[:240]}"
+        )
+
+
+def _verificar_resposta_api(status_code: int, corpo: str, etapa: str = "API") -> None:
+    if 200 <= status_code < 300:
+        return
+    if status_code in (401, 403):
+        raise ApiBloqueadaError(
+            status_code,
+            f"Chave/credencial inválida ou expirada. {corpo}",
+            etapa=etapa,
+        )
+    raise ApiBloqueadaError(status_code, corpo, etapa=etapa)
+
+
+def listar_estacoes_go(incluir_brasilia: bool = True) -> list[dict]:
+    # Tenta usar cache local (evita consultar a API do INMET toda hora)
+    if ARQUIVO_CACHE_ESTACOES.exists():
+        idade = time.time() - ARQUIVO_CACHE_ESTACOES.stat().st_mtime
+        if idade < CACHE_ESTACOES_TTL_SEG:
+            try:
+                estacoes = json.loads(ARQUIVO_CACHE_ESTACOES.read_text(encoding="utf-8"))
+                if incluir_brasilia and not any(e["codigo"] == "A001" for e in estacoes):
+                    estacoes.append(ESTACAO_BRASILIA)
+                elif not incluir_brasilia:
+                    estacoes = [e for e in estacoes if e["codigo"] != "A001"]
+                return sorted(estacoes, key=lambda x: x["codigo"])
+            except Exception:
+                pass
+
     ultimo_erro = None
     for tentativa in range(1, 4):
         try:
             r = requests.get(f"{BASE_API}/estacoes/T", headers=HEADERS, timeout=30)
             r.raise_for_status()
-            estacoes = [
+            estacoes_go = [
                 {"codigo": e["CD_ESTACAO"], "nome": (e.get("DC_NOME") or "").strip()}
                 for e in r.json()
                 if e.get("SG_ESTADO") == "GO" and e.get("CD_ESTACAO")
             ]
-            return sorted(estacoes, key=lambda x: x["codigo"])
+            # Salva cache sem Brasília para o filtro funcionar corretamente depois
+            try:
+                ARQUIVO_CACHE_ESTACOES.write_text(
+                    json.dumps(estacoes_go, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
+
+            if incluir_brasilia and not any(e["codigo"] == "A001" for e in estacoes_go):
+                estacoes_go.append(ESTACAO_BRASILIA)
+            return sorted(estacoes_go, key=lambda x: x["codigo"])
         except Exception as exc:
             ultimo_erro = exc
             if tentativa < 3:
@@ -141,7 +195,12 @@ def aguardar_tabela_estabilizar(driver, timeout: float = 8.0) -> None:
 
 
 def extrair_estacao_hoje_alvo(
-    driver, wait, codigo: str, nome: str, data_alvo_brt: str, horas_alvo: set[int]
+    driver,
+    wait,
+    codigo: str,
+    nome: str,
+    data_alvo_brt: str,
+    horas_alvo: set[int] | None = None,
 ) -> tuple[list[list[str]], list[str]]:
     url = f"https://tempo.inmet.gov.br/TabelaEstacoes/{codigo}"
     driver.get(url)
@@ -180,7 +239,9 @@ def extrair_estacao_hoje_alvo(
         hora_brt_str = dt_brt.strftime("%H:%M")
         vistas_na_tabela.append(f"{data_brt_str} {hora_brt_str}")
 
-        if data_brt_str != data_alvo_brt or dt_brt.hour not in horas_alvo:
+        if data_brt_str != data_alvo_brt:
+            continue
+        if horas_alvo is not None and dt_brt.hour not in horas_alvo:
             continue
 
         resultado.append(
@@ -295,15 +356,18 @@ def enviar_payload_api(
     return r.status_code, r.text
 
 
-def _parse_horas(texto: str) -> set[int]:
+def _parse_horas(texto: str) -> set[int] | None:
+    limpo = (texto or "").strip().lower()
+    if not limpo or limpo in {"todos", "todas", "*"}:
+        return None
     horas = set()
-    for parte in texto.split(","):
+    for parte in limpo.split(","):
         token = parte.strip().split(":")[0]
         if token.isdigit():
             h = int(token)
             if 0 <= h <= 23:
                 horas.add(h)
-    return horas or set(HORAS_ALVO_BRT)
+    return horas or None
 
 
 class ColetaWorker(QThread):
@@ -317,24 +381,62 @@ class ColetaWorker(QThread):
     def run(self) -> None:
         try:
             agora_brt = datetime.now(TZ_BRT)
-            data_alvo_brt = (self.cfg.get("data_alvo") or "").strip() or agora_brt.strftime("%d/%m/%Y")
-            try:
-                dt_alvo = datetime.strptime(data_alvo_brt, "%d/%m/%Y")
-            except ValueError:
-                self.finalizado_signal.emit(False, f"Data alvo inválida: {data_alvo_brt}")
-                return
+            modo = self.cfg.get("modo_coleta", "hora_atual")
 
-            horas_alvo = _parse_horas(self.cfg.get("horas_alvo") or "09:00,15:00,21:00")
-            horas_txt = ", ".join(f"{h:02d}:00" for h in sorted(horas_alvo))
-            self.log_signal.emit(f"Data alvo (BRT): {data_alvo_brt} | Horas: {horas_txt}")
+            if modo == "hora_atual":
+                dt_ref = agora_brt.replace(minute=0, second=0, microsecond=0)
+                data_alvo_brt = dt_ref.strftime("%d/%m/%Y")
+                dt_alvo = dt_ref
+                horas_alvo = {dt_ref.hour}
+            elif modo == "todo_dia":
+                data_alvo_brt = (self.cfg.get("data_alvo") or "").strip() or agora_brt.strftime("%d/%m/%Y")
+                try:
+                    dt_alvo = datetime.strptime(data_alvo_brt, "%d/%m/%Y")
+                except ValueError:
+                    self.finalizado_signal.emit(False, f"Data alvo inválida: {data_alvo_brt}")
+                    return
+                horas_alvo = None
+            else:
+                data_alvo_brt = (self.cfg.get("data_alvo") or "").strip() or agora_brt.strftime("%d/%m/%Y")
+                try:
+                    dt_alvo = datetime.strptime(data_alvo_brt, "%d/%m/%Y")
+                except ValueError:
+                    self.finalizado_signal.emit(False, f"Data alvo inválida: {data_alvo_brt}")
+                    return
+                horas_alvo = _parse_horas(self.cfg.get("horas_alvo") or "")
+
+            horas_txt = (
+                "TODOS"
+                if horas_alvo is None
+                else ", ".join(f"{h:02d}:00" for h in sorted(horas_alvo))
+            )
+            self.log_signal.emit(
+                f"Modo: {modo} | Data alvo (BRT): {data_alvo_brt} | Horas: {horas_txt}"
+            )
+
+            # Pré-bloqueio: se a API falhar ou a chave expirar, não inicia o Chrome
+            try:
+                status_teste, corpo_teste = testar_api(
+                    self.cfg["api_base"],
+                    self.cfg["api_key"],
+                    self.cfg["login"],
+                    self.cfg["senha"],
+                )
+                _verificar_resposta_api(status_teste, corpo_teste, etapa="pré-validação")
+            except ApiBloqueadaError as exc:
+                self.finalizado_signal.emit(False, str(exc))
+                return
 
             if dt_alvo.date() < agora_brt.date():
                 self.log_signal.emit(
                     "Aviso: a tabela web do INMET só expõe a janela recente; para dias anteriores use 'Ler CSV (vírgula)'."
                 )
 
-            estacoes_go = listar_estacoes_go()
-            self.log_signal.emit(f"Total de estações automáticas em GO: {len(estacoes_go)}")
+            incluir_brasilia = bool(self.cfg.get("incluir_brasilia", True))
+            estacoes_go = listar_estacoes_go(incluir_brasilia=incluir_brasilia)
+            self.log_signal.emit(
+                f"Total de estações em GO{' + Brasília (A001)' if incluir_brasilia else ''}: {len(estacoes_go)}"
+            )
 
             options = Options()
             if self.cfg.get("headless"):
@@ -365,11 +467,14 @@ class ColetaWorker(QThread):
                                 self.cfg["senha"],
                                 linhas,
                             )
+                            try:
+                                _verificar_resposta_api(status_code, corpo, etapa=f"envio {cod}")
+                            except ApiBloqueadaError as exc:
+                                self.log_signal.emit(f"BLOQUEIO: {exc}")
+                                raise
+
                             horas_ok = sorted({r[4] for r in linhas})
-                            if 200 <= status_code < 300:
-                                total_enviados += len(linhas)
-                            else:
-                                total_falhas_api += 1
+                            total_enviados += len(linhas)
                             self.log_signal.emit(
                                 f"[{i}/{len(estacoes_go)}] {cod} - {nome}: API HTTP {status_code} ({len(linhas)} reg. | horas={horas_ok}) -> {corpo[:180]}"
                             )
@@ -378,6 +483,9 @@ class ColetaWorker(QThread):
                             self.log_signal.emit(
                                 f"[{i}/{len(estacoes_go)}] {cod} - {nome}: SEM HORAS ALVO (tabela trouxe {len(vistas)} linhas; ex.: {amostra})"
                             )
+                    except ApiBloqueadaError:
+                        total_falhas_api += 1
+                        raise
                     except Exception as exc:
                         total_falhas_api += 1
                         motivo = str(exc).splitlines()[0]
@@ -390,6 +498,8 @@ class ColetaWorker(QThread):
                 True,
                 f"Coleta finalizada. Registros enviados: {total_enviados} | Falhas/erros: {total_falhas_api}",
             )
+        except ApiBloqueadaError as exc:
+            self.finalizado_signal.emit(False, str(exc))
         except Exception as exc:
             self.finalizado_signal.emit(False, f"Erro fatal na coleta: {exc}")
 
@@ -413,7 +523,6 @@ class ImportCsvWorker(QThread):
             tamanho_lote = 50
             total_lotes = (len(registros) + tamanho_lote - 1) // tamanho_lote
             enviados = 0
-            falhas = 0
 
             for idx in range(0, len(registros), tamanho_lote):
                 lote = registros[idx : idx + tamanho_lote]
@@ -425,17 +534,23 @@ class ImportCsvWorker(QThread):
                     self.cfg["senha"],
                     {"registros": lote},
                 )
-                if 200 <= status_code < 300:
-                    enviados += len(lote)
-                else:
-                    falhas += 1
+                try:
+                    _verificar_resposta_api(status_code, corpo, etapa=f"CSV lote {num_lote}/{total_lotes}")
+                except ApiBloqueadaError as exc:
+                    self.finalizado_signal.emit(
+                        False,
+                        f"{exc} (enviados antes do bloqueio: {enviados})",
+                    )
+                    return
+
+                enviados += len(lote)
                 self.log_signal.emit(
                     f"CSV lote {num_lote}/{total_lotes}: HTTP {status_code} ({len(lote)} reg.) -> {corpo[:180]}"
                 )
 
             self.finalizado_signal.emit(
                 True,
-                f"Importação CSV concluída. Enviados: {enviados} | Lotes com falha: {falhas}",
+                f"Importação CSV concluída. Enviados: {enviados} | Lotes com falha: 0",
             )
         except Exception as exc:
             self.finalizado_signal.emit(False, f"Erro ao ler/enviar CSV: {exc}")
@@ -461,9 +576,16 @@ class JanelaColetor(QMainWindow):
         self.txt_api_key = QLineEdit()
         self.txt_api_key.setEchoMode(QLineEdit.Password)
         self.txt_api_key.setPlaceholderText("metgo_...")
+
+        self.cmb_modo_coleta = QComboBox()
+        self.cmb_modo_coleta.addItem("Apenas hora atual (cheia)", "hora_atual")
+        self.cmb_modo_coleta.addItem("Todo o dia (todas as horas)", "todo_dia")
+        self.cmb_modo_coleta.addItem("Personalizado (Data/Horas)", "personalizado")
+
         self.txt_data_alvo = QLineEdit()
         self.txt_data_alvo.setPlaceholderText("DD/MM/AAAA (vazio = hoje BRT)")
-        self.txt_horas_alvo = QLineEdit("09:00,15:00,21:00")
+        self.txt_horas_alvo = QLineEdit("")
+        self.txt_horas_alvo.setPlaceholderText("ex.: 9, 15, 21 (vazio = todos)")
 
         grid.addWidget(QLabel("URL da API:"), 0, 0)
         grid.addWidget(self.txt_api_base, 0, 1, 1, 3)
@@ -473,15 +595,20 @@ class JanelaColetor(QMainWindow):
         grid.addWidget(self.txt_senha, 1, 3)
         grid.addWidget(QLabel("Chave API (X-API-KEY):"), 2, 0)
         grid.addWidget(self.txt_api_key, 2, 1, 1, 3)
-        grid.addWidget(QLabel("Data alvo BRT:"), 3, 0)
-        grid.addWidget(self.txt_data_alvo, 3, 1)
-        grid.addWidget(QLabel("Horas alvo BRT:"), 3, 2)
-        grid.addWidget(self.txt_horas_alvo, 3, 3)
+        grid.addWidget(QLabel("Escopo da coleta:"), 3, 0)
+        grid.addWidget(self.cmb_modo_coleta, 3, 1, 1, 3)
+        grid.addWidget(QLabel("Data alvo BRT:"), 4, 0)
+        grid.addWidget(self.txt_data_alvo, 4, 1)
+        grid.addWidget(QLabel("Horas alvo BRT:"), 4, 2)
+        grid.addWidget(self.txt_horas_alvo, 4, 3)
         layout.addLayout(grid)
 
         opcoes = QHBoxLayout()
         self.chk_headless = QCheckBox("Chrome headless")
+        self.chk_incluir_brasilia = QCheckBox("Incluir Brasília (A001)")
+        self.chk_incluir_brasilia.setChecked(True)
         opcoes.addWidget(self.chk_headless)
+        opcoes.addWidget(self.chk_incluir_brasilia)
         opcoes.addStretch()
         layout.addLayout(opcoes)
 
@@ -500,12 +627,26 @@ class JanelaColetor(QMainWindow):
         self.txt_log.setReadOnly(True)
         layout.addWidget(self.txt_log)
 
+        self.cmb_modo_coleta.currentIndexChanged.connect(self._atualizar_campos_modo)
         self.btn_testar.clicked.connect(self._on_testar_api)
         self.btn_rodar.clicked.connect(self._on_rodar_coleta)
         self.btn_ler_csv.clicked.connect(self._on_ler_csv)
         self.btn_limpar.clicked.connect(self.txt_log.clear)
 
         self._carregar_config()
+        self._atualizar_campos_modo()
+
+    def _atualizar_campos_modo(self) -> None:
+        modo = self.cmb_modo_coleta.currentData()
+        if modo == "hora_atual":
+            self.txt_data_alvo.setEnabled(False)
+            self.txt_horas_alvo.setEnabled(False)
+        elif modo == "todo_dia":
+            self.txt_data_alvo.setEnabled(True)
+            self.txt_horas_alvo.setEnabled(False)
+        else:
+            self.txt_data_alvo.setEnabled(True)
+            self.txt_horas_alvo.setEnabled(True)
 
     def _log(self, msg: str) -> None:
         tag = datetime.now(TZ_BRT).strftime("%H:%M:%S")
@@ -517,9 +658,11 @@ class JanelaColetor(QMainWindow):
             "login": self.txt_login.text().strip(),
             "senha": self.txt_senha.text(),
             "api_key": self.txt_api_key.text().strip(),
+            "modo_coleta": self.cmb_modo_coleta.currentData(),
             "data_alvo": self.txt_data_alvo.text().strip(),
             "horas_alvo": self.txt_horas_alvo.text().strip(),
             "headless": self.chk_headless.isChecked(),
+            "incluir_brasilia": self.chk_incluir_brasilia.isChecked(),
         }
 
     def _salvar_config(self) -> None:
@@ -538,8 +681,14 @@ class JanelaColetor(QMainWindow):
             self.txt_api_base.setText(dados.get("api_base") or "http://127.0.0.1:8000/api/v1")
             self.txt_login.setText(dados.get("login") or "")
             self.txt_api_key.setText(dados.get("api_key") or "")
-            self.txt_horas_alvo.setText(dados.get("horas_alvo") or "09:00,15:00,21:00")
+            self.txt_horas_alvo.setText(dados.get("horas_alvo") or "")
             self.chk_headless.setChecked(bool(dados.get("headless")))
+            self.chk_incluir_brasilia.setChecked(bool(dados.get("incluir_brasilia", True)))
+
+            modo_salvo = dados.get("modo_coleta") or "hora_atual"
+            idx = self.cmb_modo_coleta.findData(modo_salvo)
+            if idx >= 0:
+                self.cmb_modo_coleta.setCurrentIndex(idx)
         except Exception:
             pass
 
@@ -552,7 +701,10 @@ class JanelaColetor(QMainWindow):
         cfg = self._config_atual()
         try:
             status_code, corpo = testar_api(cfg["api_base"], cfg["api_key"], cfg["login"], cfg["senha"])
+            _verificar_resposta_api(status_code, corpo, etapa="Testar API")
             self._log(f"Testar API -> HTTP {status_code}: {corpo}")
+        except ApiBloqueadaError as exc:
+            self._log(f"BLOQUEADO: {exc}")
         except Exception as exc:
             self._log(f"Falha ao conectar na API: {exc}")
 
