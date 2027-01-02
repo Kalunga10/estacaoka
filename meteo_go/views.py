@@ -773,3 +773,77 @@ class ExportarCsvGOView(APIView):
         response = StreamingHttpResponse(gerar_linhas(), content_type="text/csv; charset=utf-8")
         response["Content-Disposition"] = f'attachment; filename="{filename}"'
         return response
+
+
+class Esp32SalvarView(APIView):
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        item = request.data if isinstance(request.data, dict) else {}
+
+        codigo = (
+            item.get("codigo")
+            or item.get("codigo_wmo")
+            or "ESP32_TESTE"
+        ).strip().upper()
+        estacao_nome = (item.get("estacao") or "Estacao Teste DHT11").strip() or codigo
+        uf = (item.get("uf") or "GO").strip().upper()[:2]
+        regiao = (item.get("regiao") or "CO").strip()[:16]
+
+        try:
+            with transaction.atomic():
+                estacao_obj, _ = Estacao.objects.update_or_create(
+                    codigo_wmo=codigo,
+                    defaults={
+                        "estacao": estacao_nome,
+                        "uf": uf,
+                        "regiao": regiao,
+                        "ativa": True,
+                    },
+                )
+
+                try:
+                    dt_brt = _parse_data_hora_brt(item)
+                except ValueError:
+                    dt_brt = datetime.now(TZ_BRT)
+
+                data_brt = (item.get("data_brt") or dt_brt.strftime("%d/%m/%Y")).strip()
+                hora_brt = (item.get("hora_brt") or dt_brt.strftime("%H:%M")).strip()
+                temp_inst = _dec(item.get("temp_inst_c"))
+                umid_inst = _dec(item.get("umid_inst_pct"))
+
+                valores = {
+                    "estacao_ref": estacao_obj,
+                    "estacao": estacao_nome,
+                    "data_brt": data_brt,
+                    "hora_brt": hora_brt,
+                    "data_utc": "-",
+                    "hora_utc": "",
+                    "temp_inst_c": temp_inst,
+                    "umid_inst_pct": umid_inst,
+                }
+                for campo in CAMPOS_NUM:
+                    valores.setdefault(campo, None)
+
+                salvos = _persistir_lote_registros(
+                    [(codigo, dt_brt, valores)],
+                    batch_size=1,
+                )
+        except Exception as exc:
+            return Response(
+                {"ok": False, "erro": str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        return Response(
+            {
+                "ok": True,
+                "salvos": salvos,
+                "codigo": codigo,
+                "data_hora_brt": dt_brt.isoformat(),
+                "temp_inst_c": str(temp_inst) if temp_inst is not None else None,
+                "umid_inst_pct": str(umid_inst) if umid_inst is not None else None,
+            },
+            status=status.HTTP_200_OK,
+        )

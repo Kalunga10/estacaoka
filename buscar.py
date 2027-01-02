@@ -36,14 +36,24 @@ HEADERS = {"User-Agent": "Mozilla/5.0"}
 PASTA_SAIDA = Path(r"C:\laac\dados")
 PASTA_SAIDA.mkdir(parents=True, exist_ok=True)
 ARQUIVO_CONFIG_UI = PASTA_SAIDA / "coletor_pyside_config.json"
-ARQUIVO_CACHE_ESTACOES = PASTA_SAIDA / "cache_estacoes_go.json"
+ARQUIVO_CACHE_ESTACOES = PASTA_SAIDA / "cache_estacoes_br.json"
 CACHE_ESTACOES_TTL_SEG = 24 * 3600  # 24 horas
 
 TZ_UTC = timezone.utc
-TZ_BRT = timezone(timedelta(hours=-3))  # Horário de Brasília (Goiás)
-HORAS_ALVO_BRT = {9, 15, 21}
+TZ_BRT = timezone(timedelta(hours=-3))  # Horário de Brasília
 
-ESTACAO_BRASILIA = {"codigo": "A001", "nome": "BRASILIA"}
+REGIOES_UFS = {
+    "TODAS": [
+        "AC", "AL", "AM", "AP", "BA", "CE", "DF", "ES", "GO",
+        "MA", "MG", "MS", "MT", "PA", "PB", "PE", "PI", "PR",
+        "RJ", "RN", "RO", "RR", "RS", "SC", "SE", "SP", "TO",
+    ],
+    "Norte": ["AC", "AM", "AP", "PA", "RO", "RR", "TO"],
+    "Nordeste": ["AL", "BA", "CE", "MA", "PB", "PE", "PI", "RN", "SE"],
+    "Centro-Oeste": ["DF", "GO", "MS", "MT"],
+    "Sudeste": ["ES", "MG", "RJ", "SP"],
+    "Sul": ["PR", "RS", "SC"],
+}
 
 CABECALHO_TABELA = [
     "Data_UTC",
@@ -122,17 +132,12 @@ def _verificar_resposta_api(status_code: int, corpo: str, etapa: str = "API") ->
     raise ApiBloqueadaError(status_code, corpo, etapa=etapa)
 
 
-def listar_estacoes_go(incluir_brasilia: bool = True) -> list[dict]:
-    # Tenta usar cache local (evita consultar a API do INMET toda hora)
+def listar_todas_estacoes_inmet() -> list[dict]:
     if ARQUIVO_CACHE_ESTACOES.exists():
         idade = time.time() - ARQUIVO_CACHE_ESTACOES.stat().st_mtime
         if idade < CACHE_ESTACOES_TTL_SEG:
             try:
                 estacoes = json.loads(ARQUIVO_CACHE_ESTACOES.read_text(encoding="utf-8"))
-                if incluir_brasilia and not any(e["codigo"] == "A001" for e in estacoes):
-                    estacoes.append(ESTACAO_BRASILIA)
-                elif not incluir_brasilia:
-                    estacoes = [e for e in estacoes if e["codigo"] != "A001"]
                 return sorted(estacoes, key=lambda x: x["codigo"])
             except Exception:
                 pass
@@ -142,28 +147,37 @@ def listar_estacoes_go(incluir_brasilia: bool = True) -> list[dict]:
         try:
             r = requests.get(f"{BASE_API}/estacoes/T", headers=HEADERS, timeout=30)
             r.raise_for_status()
-            estacoes_go = [
-                {"codigo": e["CD_ESTACAO"], "nome": (e.get("DC_NOME") or "").strip()}
+            estacoes = [
+                {
+                    "codigo": e["CD_ESTACAO"].strip(),
+                    "nome": (e.get("DC_NOME") or "").strip(),
+                    "estado": (e.get("SG_ESTADO") or "").strip().upper(),
+                }
                 for e in r.json()
-                if e.get("SG_ESTADO") == "GO" and e.get("CD_ESTACAO")
+                if e.get("CD_ESTACAO") and e.get("SG_ESTADO")
             ]
-            # Salva cache sem Brasília para o filtro funcionar corretamente depois
             try:
                 ARQUIVO_CACHE_ESTACOES.write_text(
-                    json.dumps(estacoes_go, ensure_ascii=False, indent=2),
+                    json.dumps(estacoes, ensure_ascii=False, indent=2),
                     encoding="utf-8",
                 )
             except Exception:
                 pass
-
-            if incluir_brasilia and not any(e["codigo"] == "A001" for e in estacoes_go):
-                estacoes_go.append(ESTACAO_BRASILIA)
-            return sorted(estacoes_go, key=lambda x: x["codigo"])
+            return sorted(estacoes, key=lambda x: x["codigo"])
         except Exception as exc:
             ultimo_erro = exc
             if tentativa < 3:
                 time.sleep(2 * tentativa)
     raise ultimo_erro
+
+
+def filtrar_estacoes(estacoes: list[dict], regiao: str, estado: str) -> list[dict]:
+    if estado and estado != "TODOS":
+        return [e for e in estacoes if e.get("estado") == estado]
+    if regiao and regiao != "TODAS":
+        ufs = set(REGIOES_UFS.get(regiao, []))
+        return [e for e in estacoes if e.get("estado") in ufs]
+    return estacoes
 
 
 def utc_para_brt(data_str: str, hora_str: str) -> datetime:
@@ -410,8 +424,10 @@ class ColetaWorker(QThread):
                 if horas_alvo is None
                 else ", ".join(f"{h:02d}:00" for h in sorted(horas_alvo))
             )
+            regiao = self.cfg.get("regiao", "TODAS")
+            estado = self.cfg.get("estado", "TODOS")
             self.log_signal.emit(
-                f"Modo: {modo} | Data alvo (BRT): {data_alvo_brt} | Horas: {horas_txt}"
+                f"Modo: {modo} | Região: {regiao} | Estado: {estado} | Data alvo (BRT): {data_alvo_brt} | Horas: {horas_txt}"
             )
 
             # Pré-bloqueio: se a API falhar ou a chave expirar, não inicia o Chrome
@@ -432,11 +448,14 @@ class ColetaWorker(QThread):
                     "Aviso: a tabela web do INMET só expõe a janela recente; para dias anteriores use 'Ler CSV (vírgula)'."
                 )
 
-            incluir_brasilia = bool(self.cfg.get("incluir_brasilia", True))
-            estacoes_go = listar_estacoes_go(incluir_brasilia=incluir_brasilia)
+            todas_estacoes = listar_todas_estacoes_inmet()
+            estacoes_alvo = filtrar_estacoes(todas_estacoes, regiao, estado)
             self.log_signal.emit(
-                f"Total de estações em GO{' + Brasília (A001)' if incluir_brasilia else ''}: {len(estacoes_go)}"
+                f"Total de estações selecionadas ({regiao} / {estado}): {len(estacoes_alvo)}"
             )
+            if not estacoes_alvo:
+                self.finalizado_signal.emit(False, "Nenhuma estação encontrada para o filtro selecionado.")
+                return
 
             options = Options()
             if self.cfg.get("headless"):
@@ -452,9 +471,10 @@ class ColetaWorker(QThread):
             total_falhas_api = 0
 
             try:
-                for i, est in enumerate(estacoes_go, start=1):
+                for i, est in enumerate(estacoes_alvo, start=1):
                     cod = est["codigo"]
                     nome = est["nome"]
+                    uf = est.get("estado", "")
                     try:
                         linhas, vistas = extrair_estacao_hoje_alvo(
                             driver, wait, cod, nome, data_alvo_brt, horas_alvo
@@ -476,12 +496,12 @@ class ColetaWorker(QThread):
                             horas_ok = sorted({r[4] for r in linhas})
                             total_enviados += len(linhas)
                             self.log_signal.emit(
-                                f"[{i}/{len(estacoes_go)}] {cod} - {nome}: API HTTP {status_code} ({len(linhas)} reg. | horas={horas_ok}) -> {corpo[:180]}"
+                                f"[{i}/{len(estacoes_alvo)}] {cod} ({uf}) - {nome}: API HTTP {status_code} ({len(linhas)} reg. | horas={horas_ok}) -> {corpo[:180]}"
                             )
                         else:
                             amostra = ", ".join(vistas[:5]) if vistas else "nenhuma data válida"
                             self.log_signal.emit(
-                                f"[{i}/{len(estacoes_go)}] {cod} - {nome}: SEM HORAS ALVO (tabela trouxe {len(vistas)} linhas; ex.: {amostra})"
+                                f"[{i}/{len(estacoes_alvo)}] {cod} ({uf}) - {nome}: SEM HORAS ALVO (tabela trouxe {len(vistas)} linhas; ex.: {amostra})"
                             )
                     except ApiBloqueadaError:
                         total_falhas_api += 1
@@ -489,7 +509,9 @@ class ColetaWorker(QThread):
                     except Exception as exc:
                         total_falhas_api += 1
                         motivo = str(exc).splitlines()[0]
-                        self.log_signal.emit(f"[{i}/{len(estacoes_go)}] {cod} - {nome}: ERRO - {motivo}")
+                        self.log_signal.emit(
+                            f"[{i}/{len(estacoes_alvo)}] {cod} ({uf}) - {nome}: ERRO - {motivo}"
+                        )
                     time.sleep(1.5)
             finally:
                 driver.quit()
@@ -559,8 +581,8 @@ class ImportCsvWorker(QThread):
 class JanelaColetor(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Coletor INMET GO -> API Django (PySide6)")
-        self.resize(780, 560)
+        self.setWindowTitle("Coletor INMET -> API Django (PySide6)")
+        self.resize(800, 600)
         self.worker = None
 
         central = QWidget()
@@ -576,6 +598,13 @@ class JanelaColetor(QMainWindow):
         self.txt_api_key = QLineEdit()
         self.txt_api_key.setEchoMode(QLineEdit.Password)
         self.txt_api_key.setPlaceholderText("metgo_...")
+
+        self.cmb_regiao = QComboBox()
+        self.cmb_regiao.addItem("Todas as regiões", "TODAS")
+        for regiao in ("Norte", "Nordeste", "Centro-Oeste", "Sudeste", "Sul"):
+            self.cmb_regiao.addItem(regiao, regiao)
+
+        self.cmb_estado = QComboBox()
 
         self.cmb_modo_coleta = QComboBox()
         self.cmb_modo_coleta.addItem("Apenas hora atual (cheia)", "hora_atual")
@@ -595,20 +624,21 @@ class JanelaColetor(QMainWindow):
         grid.addWidget(self.txt_senha, 1, 3)
         grid.addWidget(QLabel("Chave API (X-API-KEY):"), 2, 0)
         grid.addWidget(self.txt_api_key, 2, 1, 1, 3)
-        grid.addWidget(QLabel("Escopo da coleta:"), 3, 0)
-        grid.addWidget(self.cmb_modo_coleta, 3, 1, 1, 3)
-        grid.addWidget(QLabel("Data alvo BRT:"), 4, 0)
-        grid.addWidget(self.txt_data_alvo, 4, 1)
-        grid.addWidget(QLabel("Horas alvo BRT:"), 4, 2)
-        grid.addWidget(self.txt_horas_alvo, 4, 3)
+        grid.addWidget(QLabel("Região:"), 3, 0)
+        grid.addWidget(self.cmb_regiao, 3, 1)
+        grid.addWidget(QLabel("Estado (UF):"), 3, 2)
+        grid.addWidget(self.cmb_estado, 3, 3)
+        grid.addWidget(QLabel("Escopo da coleta:"), 4, 0)
+        grid.addWidget(self.cmb_modo_coleta, 4, 1, 1, 3)
+        grid.addWidget(QLabel("Data alvo BRT:"), 5, 0)
+        grid.addWidget(self.txt_data_alvo, 5, 1)
+        grid.addWidget(QLabel("Horas alvo BRT:"), 5, 2)
+        grid.addWidget(self.txt_horas_alvo, 5, 3)
         layout.addLayout(grid)
 
         opcoes = QHBoxLayout()
         self.chk_headless = QCheckBox("Chrome headless")
-        self.chk_incluir_brasilia = QCheckBox("Incluir Brasília (A001)")
-        self.chk_incluir_brasilia.setChecked(True)
         opcoes.addWidget(self.chk_headless)
-        opcoes.addWidget(self.chk_incluir_brasilia)
         opcoes.addStretch()
         layout.addLayout(opcoes)
 
@@ -627,14 +657,33 @@ class JanelaColetor(QMainWindow):
         self.txt_log.setReadOnly(True)
         layout.addWidget(self.txt_log)
 
+        self.cmb_regiao.currentIndexChanged.connect(self._atualizar_estados_por_regiao)
         self.cmb_modo_coleta.currentIndexChanged.connect(self._atualizar_campos_modo)
         self.btn_testar.clicked.connect(self._on_testar_api)
         self.btn_rodar.clicked.connect(self._on_rodar_coleta)
         self.btn_ler_csv.clicked.connect(self._on_ler_csv)
         self.btn_limpar.clicked.connect(self.txt_log.clear)
 
+        self._atualizar_estados_por_regiao()
         self._carregar_config()
         self._atualizar_campos_modo()
+
+    def _atualizar_estados_por_regiao(self, estado_preferido: str | None = None) -> None:
+        regiao = self.cmb_regiao.currentData() or "TODAS"
+        ufs = REGIOES_UFS.get(regiao, REGIOES_UFS["TODAS"])
+        estado_atual = estado_preferido if isinstance(estado_preferido, str) else self.cmb_estado.currentData()
+
+        self.cmb_estado.blockSignals(True)
+        self.cmb_estado.clear()
+        self.cmb_estado.addItem("Todos os estados", "TODOS")
+        for uf in ufs:
+            self.cmb_estado.addItem(uf, uf)
+
+        if estado_atual:
+            idx = self.cmb_estado.findData(estado_atual)
+            if idx >= 0:
+                self.cmb_estado.setCurrentIndex(idx)
+        self.cmb_estado.blockSignals(False)
 
     def _atualizar_campos_modo(self) -> None:
         modo = self.cmb_modo_coleta.currentData()
@@ -658,11 +707,12 @@ class JanelaColetor(QMainWindow):
             "login": self.txt_login.text().strip(),
             "senha": self.txt_senha.text(),
             "api_key": self.txt_api_key.text().strip(),
+            "regiao": self.cmb_regiao.currentData(),
+            "estado": self.cmb_estado.currentData(),
             "modo_coleta": self.cmb_modo_coleta.currentData(),
             "data_alvo": self.txt_data_alvo.text().strip(),
             "horas_alvo": self.txt_horas_alvo.text().strip(),
             "headless": self.chk_headless.isChecked(),
-            "incluir_brasilia": self.chk_incluir_brasilia.isChecked(),
         }
 
     def _salvar_config(self) -> None:
@@ -683,7 +733,12 @@ class JanelaColetor(QMainWindow):
             self.txt_api_key.setText(dados.get("api_key") or "")
             self.txt_horas_alvo.setText(dados.get("horas_alvo") or "")
             self.chk_headless.setChecked(bool(dados.get("headless")))
-            self.chk_incluir_brasilia.setChecked(bool(dados.get("incluir_brasilia", True)))
+
+            regiao_salva = dados.get("regiao") or "TODAS"
+            idx_r = self.cmb_regiao.findData(regiao_salva)
+            if idx_r >= 0:
+                self.cmb_regiao.setCurrentIndex(idx_r)
+            self._atualizar_estados_por_regiao(dados.get("estado") or "TODOS")
 
             modo_salvo = dados.get("modo_coleta") or "hora_atual"
             idx = self.cmb_modo_coleta.findData(modo_salvo)
