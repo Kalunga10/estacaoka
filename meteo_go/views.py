@@ -67,6 +67,7 @@ MAPA_COLUNAS_CSV = {
     "vel. vento (m/s)": "vento_vel_ms",
     "dir. vento (m/s)": "vento_dir_graus",
     "dir. vento (graus)": "vento_dir_graus",
+    "dir. vento (°)": "vento_dir_graus",
     "raj. vento (m/s)": "vento_raj_ms",
     "radiacao (kj/m²)": "radiacao_kj_m2",
     "radiacao (kj/m2)": "radiacao_kj_m2",
@@ -265,11 +266,16 @@ def _preparar_registro(item: dict, cache_estacoes: dict, contexto: dict = None):
     hora_brt_calc = (item_norm.get("hora_brt") or "").strip() or _normalizar_hora_utc_para_brt(
         item_norm.get("hora_utc") or item_norm.get("hora (utc)") or ""
     )
+    data_brt_calc = (
+        item_norm.get("data_brt")
+        or item_norm.get("data")
+        or dt_brt.strftime("%d/%m/%Y")
+    ).strip()
 
     valores = {
         "estacao_ref": estacao_obj,
         "estacao": estacao_obj.estacao if nome_estacao == "-" else nome_estacao,
-        "data_brt": (item_norm.get("data_brt") or item_norm.get("data") or dt_brt.strftime("%d/%m/%Y")).strip(),
+        "data_brt": data_brt_calc,
         "hora_brt": hora_brt_calc or dt_brt.strftime("%H:%M"),
         "data_utc": (item_norm.get("data_utc") or "").strip() or "-",
         "hora_utc": (item_norm.get("hora_utc") or item_norm.get("hora (utc)") or "").strip(),
