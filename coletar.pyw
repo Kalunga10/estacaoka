@@ -301,7 +301,7 @@ def _linha_para_registro_json(row: list[str]) -> dict:
     }
     for idx, chave in MAPA_CAMPOS_NUM:
         raw = valores[idx].strip()
-        dados[chave] = None if raw in ("", "-") else raw
+        dados[chave] = None if raw in ("", "-") else raw.replace(",", ".")
     return dados
 
 
@@ -430,7 +430,6 @@ class ColetaWorker(QThread):
                 f"Modo: {modo} | Região: {regiao} | Estado: {estado} | Data alvo (BRT): {data_alvo_brt} | Horas: {horas_txt}"
             )
 
-            # Pré-bloqueio: se a API falhar ou a chave expirar, não inicia o Chrome
             try:
                 status_teste, corpo_teste = testar_api(
                     self.cfg["api_base"],
@@ -734,6 +733,7 @@ class JanelaColetor(QMainWindow):
             self.txt_api_base.setText(dados.get("api_base") or "http://127.0.0.1:8000/api/v1")
             self.txt_login.setText(dados.get("login") or "")
             self.txt_api_key.setText(dados.get("api_key") or "")
+            self.txt_data_alvo.setText(dados.get("data_alvo") or "")
             self.txt_horas_alvo.setText(dados.get("horas_alvo") or "")
             self.chk_headless.setChecked(bool(dados.get("headless")))
 

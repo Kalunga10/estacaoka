@@ -793,7 +793,7 @@ class Esp32SalvarView(APIView):
             or item.get("codigo_wmo")
             or "ESP32_TESTE"
         ).strip().upper()
-        estacao_nome = (item.get("estacao") or "Estacao Teste DHT11").strip() or codigo
+        estacao_nome = (item.get("estacao") or "Estacao Teste DHT11+BMP280").strip() or codigo
         uf = (item.get("uf") or "GO").strip().upper()[:2]
         regiao = (item.get("regiao") or "CO").strip()[:16]
 
@@ -818,6 +818,7 @@ class Esp32SalvarView(APIView):
                 hora_brt = (item.get("hora_brt") or dt_brt.strftime("%H:%M")).strip()
                 temp_inst = _dec(item.get("temp_inst_c"))
                 umid_inst = _dec(item.get("umid_inst_pct"))
+                pressao_inst = _dec(item.get("pressao_inst_hpa"))
 
                 valores = {
                     "estacao_ref": estacao_obj,
@@ -828,6 +829,7 @@ class Esp32SalvarView(APIView):
                     "hora_utc": "",
                     "temp_inst_c": temp_inst,
                     "umid_inst_pct": umid_inst,
+                    "pressao_inst_hpa": pressao_inst,
                 }
                 for campo in CAMPOS_NUM:
                     valores.setdefault(campo, None)
@@ -850,6 +852,7 @@ class Esp32SalvarView(APIView):
                 "data_hora_brt": dt_brt.isoformat(),
                 "temp_inst_c": str(temp_inst) if temp_inst is not None else None,
                 "umid_inst_pct": str(umid_inst) if umid_inst is not None else None,
+                "pressao_inst_hpa": str(pressao_inst) if pressao_inst is not None else None,
             },
             status=status.HTTP_200_OK,
         )
