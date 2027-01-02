@@ -127,10 +127,10 @@ def _detectar_delimitador(amostra: str) -> str:
     return ","
 
 
-def _normalizar_hora_utc_para_brt(hora_utc_raw: str) -> str:
+def _parse_hora_utc(hora_utc_raw: str):
     texto = (hora_utc_raw or "").strip().strip('"')
     if not texto:
-        return ""
+        return None
     if ":" in texto:
         partes = texto.split(":")
         h = int(partes[0])
@@ -142,7 +142,14 @@ def _normalizar_hora_utc_para_brt(hora_utc_raw: str) -> str:
 
     if not (0 <= h <= 23 and 0 <= m <= 59):
         raise ValueError(f"Hora UTC inválida: '{hora_utc_raw}'.")
+    return h, m
 
+
+def _normalizar_hora_utc_para_brt(hora_utc_raw: str) -> str:
+    parsed = _parse_hora_utc(hora_utc_raw)
+    if parsed is None:
+        return ""
+    h, m = parsed
     dt_utc = datetime(2000, 1, 1, h, m, tzinfo=timezone.utc)
     dt_brt = dt_utc.astimezone(TZ_BRT)
     return dt_brt.strftime("%H:%M")
@@ -165,18 +172,36 @@ def _parse_data_hora_brt(item: dict):
             dt = dt.astimezone(TZ_BRT)
         return dt
 
-    data_brt = (item.get("data_brt") or item.get("data") or "").strip()
+    data_ref = (item.get("data_brt") or item.get("data") or "").strip()
     hora_brt = (item.get("hora_brt") or "").strip()
-    if not hora_brt:
-        hora_brt = _normalizar_hora_utc_para_brt(
-            item.get("hora_utc") or item.get("hora (utc)") or ""
-        )
+    hora_utc_raw = item.get("hora_utc") or item.get("hora (utc)") or ""
 
-    if not data_brt or not hora_brt:
+    if not data_ref:
         raise ValueError("Informe 'data_hora_brt' ou 'data_brt' e 'hora_brt' (ou 'hora_utc').")
 
-    dt = datetime.strptime(f"{data_brt} {hora_brt}", "%d/%m/%Y %H:%M")
-    return dt.replace(tzinfo=TZ_BRT)
+    data_base = datetime.strptime(data_ref, "%d/%m/%Y").date()
+
+    if hora_brt:
+        hora_limpa = hora_brt.strip()
+        partes = hora_limpa.split(":")
+        h = int(partes[0])
+        m = int(partes[1]) if len(partes) > 1 else 0
+        return datetime(data_base.year, data_base.month, data_base.day, h, m, tzinfo=TZ_BRT)
+
+    parsed_utc = _parse_hora_utc(hora_utc_raw)
+    if parsed_utc is None:
+        raise ValueError("Informe 'data_hora_brt' ou 'data_brt' e 'hora_brt' (ou 'hora_utc').")
+
+    h_utc, m_utc = parsed_utc
+    dt_utc = datetime(data_base.year, data_base.month, data_base.day, h_utc, m_utc, tzinfo=timezone.utc)
+    dt_brt = dt_utc.astimezone(TZ_BRT)
+
+    # Tabela do INMET rotula 0000/0100/0200 UTC com a data de referência D-0,
+    # mas em BRT (UTC-3) essas horas pertencem a 21:00/22:00/23:00 de D-1.
+    if h_utc < 3:
+        dt_brt = dt_brt - timedelta(days=1)
+
+    return dt_brt
 
 
 def _upsert_estacao(item: dict) -> Estacao:
@@ -263,22 +288,27 @@ def _preparar_registro(item: dict, cache_estacoes: dict, contexto: dict = None):
                 estacao_obj.save(update_fields=campos_atualizar)
         cache_estacoes[codigo] = estacao_obj
 
-    hora_brt_calc = (item_norm.get("hora_brt") or "").strip() or _normalizar_hora_utc_para_brt(
-        item_norm.get("hora_utc") or item_norm.get("hora (utc)") or ""
-    )
+    hora_utc_raw = (item_norm.get("hora_utc") or item_norm.get("hora (utc)") or "").strip()
+    veio_de_utc = not (item_norm.get("hora_brt") or "").strip() and bool(hora_utc_raw)
+
     data_brt_calc = (
-        item_norm.get("data_brt")
-        or item_norm.get("data")
-        or dt_brt.strftime("%d/%m/%Y")
-    ).strip()
+        dt_brt.strftime("%d/%m/%Y")
+        if veio_de_utc
+        else (item_norm.get("data_brt") or item_norm.get("data") or dt_brt.strftime("%d/%m/%Y")).strip()
+    )
+    hora_brt_calc = (
+        dt_brt.strftime("%H:%M")
+        if veio_de_utc
+        else ((item_norm.get("hora_brt") or "").strip() or dt_brt.strftime("%H:%M"))
+    )
 
     valores = {
         "estacao_ref": estacao_obj,
         "estacao": estacao_obj.estacao if nome_estacao == "-" else nome_estacao,
         "data_brt": data_brt_calc,
-        "hora_brt": hora_brt_calc or dt_brt.strftime("%H:%M"),
+        "hora_brt": hora_brt_calc,
         "data_utc": (item_norm.get("data_utc") or "").strip() or "-",
-        "hora_utc": (item_norm.get("hora_utc") or item_norm.get("hora (utc)") or "").strip(),
+        "hora_utc": hora_utc_raw,
     }
     for campo in CAMPOS_NUM:
         valores[campo] = _dec(item_norm.get(campo))
