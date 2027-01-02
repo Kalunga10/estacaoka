@@ -192,7 +192,7 @@ def utc_para_brt(data_str: str, hora_str: str) -> datetime:
     raise ValueError(f"Data/hora UTC inválida: {data_str!r} {hora_str!r}")
 
 
-def aguardar_tabela_estabilizar(driver, timeout: float = 8.0) -> None:
+def aguardar_tabela_estabilizar(driver, timeout: float = 12.0) -> None:
     fim = time.time() + timeout
     ultimo_total = -1
     estavel = 0
@@ -221,7 +221,7 @@ def extrair_estacao_hoje_alvo(
 
     tabela = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "table")))
     wait.until(lambda d: len(d.find_elements(By.CSS_SELECTOR, "table tbody tr")) > 0)
-    aguardar_tabela_estabilizar(driver, timeout=8.0)
+    aguardar_tabela_estabilizar(driver, timeout=12.0)
 
     linhas_tr = tabela.find_elements(By.CSS_SELECTOR, "tbody tr")
     if not linhas_tr:
@@ -366,7 +366,7 @@ def enviar_payload_api(
     url = f"{api_base.rstrip('/')}/meteo/go/salvar/"
     headers = _headers_api(api_key, login, senha)
     headers["Content-Type"] = "application/json"
-    r = requests.post(url, headers=headers, json=payload, timeout=30)
+    r = requests.post(url, headers=headers, json=payload, timeout=60)
     return r.status_code, r.text
 
 
@@ -514,7 +514,10 @@ class ColetaWorker(QThread):
                         )
                     time.sleep(1.5)
             finally:
-                driver.quit()
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
 
             self.finalizado_signal.emit(
                 True,
